@@ -1,0 +1,139 @@
+name: NSFA Initialization Sensitivity
+
+on:
+  workflow_dispatch:
+    inputs:
+      n_iter:
+        description: "Total MCMC sweeps per chain"
+        required: false
+        default: "20000"
+        type: string
+      burn_in:
+        description: "Burn-in sweeps per chain"
+        required: false
+        default: "10000"
+        type: string
+      thin:
+        description: "Thinning interval"
+        required: false
+        default: "10"
+        type: string
+      svd_k0:
+        description: "Initial rank K0 for SVD warm start"
+        required: false
+        default: "30"
+        type: string
+      svd_threshold:
+        description: "SVD loading SE threshold multiplier"
+        required: false
+        default: "2.0"
+        type: string
+      cov_ess_stride:
+        description: "Variable stride for upper-triangle covariance ESS (1 = full)"
+        required: false
+        default: "8"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  unit-tests:
+    name: Unit Tests (SVD Init)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
+      - name: Run unit tests
+        run: pytest -q tests/test_svd_init.py
+
+  run-chain:
+    name: "${{ matrix.scenario }} — ${{ matrix.init_tag }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [demo1, demo2]
+        init_tag: [ibp, svd]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[demo,ess]"
+      - name: Run MCMC worker (${{ matrix.scenario }} / ${{ matrix.init_tag }})
+        env:
+          JAX_PLATFORMS: cpu
+        run: |
+          python -m demos.run_init_sensitivity worker \
+            --scenario "${{ matrix.scenario }}" \
+            --init-tag "${{ matrix.init_tag }}" \
+            --svd-k0 "${{ inputs.svd_k0 || '30' }}" \
+            --svd-threshold "${{ inputs.svd_threshold || '2.0' }}" \
+            --n-iter "${{ inputs.n_iter || '20000' }}" \
+            --burn-in "${{ inputs.burn_in || '10000' }}" \
+            --thin "${{ inputs.thin || '10' }}" \
+            --cov-ess-stride "${{ inputs.cov_ess_stride || '8' }}" \
+            --output-dir "worker_out/${{ matrix.scenario }}_${{ matrix.init_tag }}"
+      - name: Upload worker bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-${{ matrix.scenario }}-${{ matrix.init_tag }}
+          path: worker_out/
+          retention-days: 30
+
+  summarize:
+    name: Aggregate Plots & Summary Report
+    needs: [unit-tests, run-chain]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[demo,ess]"
+      - name: Download all worker bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: worker-*
+          path: all_workers
+          merge-multiple: true
+      - name: Generate summary tables and comparison plots
+        env:
+          JAX_PLATFORMS: cpu
+        run: |
+          python -m demos.run_init_sensitivity summarize \
+            --input-dir all_workers \
+            --output-dir results/init_sensitivity
+      - name: Upload combined results artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nsfa-init-sensitivity-results
+          path: results/init_sensitivity/
+          retention-days: 90
+      - name: Publish report and plots to results/init-sensitivity branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B results/init-sensitivity
+          git add -f results/init_sensitivity/
+          git commit -m "Publish NSFA initialization sensitivity results (run ${{ github.run_number }})"
+          git push -f origin results/init-sensitivity
