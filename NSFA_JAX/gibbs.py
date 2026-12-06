@@ -29,6 +29,9 @@ class GibbsNSFA:
         burn_in=1000,
         thin=1,
         center=True,
+        init="ibp",
+        init_k=None,
+        svd_threshold=2.0,
         seed=None,
         verbose=True,
         **sampler_kwargs,
@@ -39,6 +42,9 @@ class GibbsNSFA:
         self.burn_in = burn_in
         self.thin = thin
         self.center = center
+        self.init = init
+        self.init_k = init_k
+        self.svd_threshold = svd_threshold
         self.seed = seed
         self.verbose = verbose
         self.sampler_kwargs = dict(sampler_kwargs)
@@ -92,6 +98,9 @@ class GibbsNSFA:
             burn_in=self.burn_in,
             thin=self.thin,
             alpha=self.alpha,
+            init=self.init,
+            init_k=self.init_k,
+            svd_threshold=self.svd_threshold,
             seed=self.seed,
             verbose=self.verbose,
             **self.sampler_kwargs,

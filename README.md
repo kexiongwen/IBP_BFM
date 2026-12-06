@@ -119,7 +119,7 @@ The binary matrix \(Z\) follows a one-parameter IBP prior. For a row of length \
 - New feature count: \(\operatorname{Poisson}(\alpha/D)\).
 - All Gamma distributions use **shape-rate** parameterization.
 
-Default initialization follows the original NSFA MATLAB implementation: sequential IBP generation, Gaussian active loadings and scores, and prior draws for sampled hyperparameters. There is deliberately no PCA initialization branch.
+Default initialization (`init="ibp"`) follows the original NSFA MATLAB implementation: sequential IBP generation, Gaussian active loadings and scores, and prior draws for sampled hyperparameters. An optional thresholded SVD warm start (`init="svd"`, with explicit `init_k` and `svd_threshold`) is also available for initialization-sensitivity studies.
 
 ## Sampling options
 
@@ -136,6 +136,7 @@ The defaults sample diagonal noise variances, per-factor loading precisions, and
 | `learn_loading_scale=True` | Sample the hierarchical loading rate |
 | `proposal_pi=0` | Use the original prior-only Poisson feature proposal |
 | `proposal_pi=0.1` | Use the accelerated singleton mixture proposal (default) |
+| `init="svd", init_k=K0` | Warm-start from a rank-`K0` thresholded SVD (`svd_threshold=2.0`) |
 
 `proposal_pi` must remain in `[0, 1)` after float32 conversion.
 

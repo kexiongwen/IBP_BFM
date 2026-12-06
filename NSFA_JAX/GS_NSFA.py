@@ -28,6 +28,7 @@ __all__ = [
     "SamplerOptions",
     "Hyperparameters",
     "ibp_initialization",
+    "svd_initialization",
     "initialize_state",
 ]
 
@@ -130,6 +131,152 @@ def ibp_initialization(
     return jax.lax.fori_loop(0, D, body, initial)
 
 
+def svd_initialization(
+    Y: jax.Array,
+    observed_mask: jax.Array,
+    init_k: int,
+    max_factors: int,
+    hyper: Hyperparameters,
+    options: SamplerOptions,
+    *,
+    svd_threshold: float = 2.0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Initialize sparse loadings, scores, and scales via thresholded SVD.
+
+    ``Y`` and ``observed_mask`` have internal shape ``(D, N)``; unobserved
+    entries are zero-filled so held-out values never leak into initialization.
+    From the rank-``init_k`` SVD ``U S V.T`` of observed data, scores are scaled
+    to unit row variance (``sqrt(N) * V.T``) and raw loadings ``U S / sqrt(N)``
+    are hard-thresholded at ``svd_threshold * sqrt(sigma2_svd / n_d)``, i.e. on
+    each feature's loading standard-error scale.
+    """
+    Y = jnp.asarray(Y)
+    D, N = Y.shape
+    dtype = Y.dtype
+    init_k = _integer("init_k", init_k, 0)
+    max_factors = _integer("max_factors", max_factors, 1)
+    if init_k > min(D, N):
+        raise ValueError(
+            f"init_k must be <= min(N, D) = {min(D, N)}, got {init_k}"
+        )
+    if (
+        isinstance(svd_threshold, (bool, np.bool_))
+        or not np.isfinite(svd_threshold)
+        or svd_threshold < 0
+    ):
+        raise ValueError(
+            f"svd_threshold must be finite and >= 0, got {svd_threshold!r}"
+        )
+
+    mask_bool = jnp.asarray(observed_mask, dtype=jnp.bool_)
+    mask_f = mask_bool.astype(dtype)
+    Y_obs = jnp.where(mask_bool, Y, jnp.zeros((), dtype=dtype))
+    obs_counts = jnp.sum(mask_f, axis=1)
+    safe_counts = jnp.maximum(obs_counts, 1.0)
+    tiny = jnp.finfo(dtype).tiny
+
+    if init_k > max_factors:
+        Z = jnp.zeros((D, max_factors), dtype=jnp.bool_)
+        G = jnp.zeros((D, max_factors), dtype=dtype)
+        X = jnp.zeros((max_factors, N), dtype=dtype)
+        overflow = jnp.asarray(True)
+    elif init_k == 0:
+        Z = jnp.zeros((D, max_factors), dtype=jnp.bool_)
+        G = jnp.zeros((D, max_factors), dtype=dtype)
+        X = jnp.zeros((max_factors, N), dtype=dtype)
+        overflow = jnp.asarray(False)
+    else:
+        U, s, Vt = jnp.linalg.svd(Y_obs, full_matrices=False)
+        U_k = U[:, :init_k]
+        s_k = s[:init_k]
+        Vt_k = Vt[:init_k, :]
+
+        # Fix singular-vector signs deterministically across backends.
+        max_idx = jnp.argmax(jnp.abs(U_k), axis=0)
+        signs = jnp.sign(U_k[max_idx, jnp.arange(init_k)])
+        signs = jnp.where(signs == 0, jnp.ones((), dtype=dtype), signs)
+        U_k = U_k * signs[None, :]
+        Vt_k = Vt_k * signs[:, None]
+
+        sqrt_N = jnp.sqrt(jnp.asarray(N, dtype=dtype))
+        X_raw = sqrt_N * Vt_k
+        G_raw = (U_k * s_k[None, :]) / sqrt_N
+
+        R_svd = (Y_obs - G_raw @ X_raw) * mask_f
+        rss_svd = jnp.sum(R_svd * R_svd, axis=1)
+        if options.sample_noise:
+            if options.isotropic:
+                iso_dof = jnp.maximum(
+                    jnp.sum(obs_counts) - init_k * (D + N - init_k), 0.0
+                )
+                iso_var = (hyper.b_noise + 0.5 * jnp.sum(rss_svd)) / (
+                    hyper.a_noise + 0.5 * iso_dof
+                )
+                sigma2_svd = jnp.full((D,), iso_var, dtype=dtype)
+            else:
+                dof_d = jnp.maximum(obs_counts - init_k, 0.0)
+                sigma2_svd = (hyper.b_noise + 0.5 * rss_svd) / (
+                    hyper.a_noise + 0.5 * dof_d
+                )
+        else:
+            sigma2_svd = jnp.full(
+                (D,), 1.0 / hyper.fixed_noise_precision, dtype=dtype
+            )
+        sigma2_svd = jnp.maximum(sigma2_svd, tiny)
+
+        threshold_scale = jnp.asarray(svd_threshold, dtype=dtype)
+        cutoff_d = threshold_scale * jnp.sqrt(sigma2_svd / safe_counts)
+        Z_k = (jnp.abs(G_raw) > cutoff_d[:, None]) & (G_raw != 0.0)
+        G_k = jnp.where(Z_k, G_raw, jnp.zeros((), dtype=dtype))
+
+        Z = jnp.zeros((D, max_factors), dtype=jnp.bool_).at[:, :init_k].set(Z_k)
+        G = jnp.zeros((D, max_factors), dtype=dtype).at[:, :init_k].set(G_k)
+        active = jnp.any(Z, axis=0)
+        X = jnp.zeros((max_factors, N), dtype=dtype).at[:init_k, :].set(X_raw)
+        X = jnp.where(active[:, None], X, jnp.zeros((), dtype=dtype))
+        overflow = jnp.asarray(False)
+
+    active = jnp.any(Z, axis=0)
+    if options.sample_noise:
+        E_init = (Y_obs - G @ X) * mask_f
+        rss = jnp.sum(E_init * E_init, axis=1)
+        if options.isotropic:
+            iso_sigma2 = (hyper.b_noise + 0.5 * jnp.sum(rss)) / (
+                hyper.a_noise + 0.5 * jnp.sum(obs_counts)
+            )
+            sigma2 = jnp.full((D,), jnp.maximum(iso_sigma2, tiny), dtype=dtype)
+        else:
+            sigma2 = (hyper.b_noise + 0.5 * rss) / (
+                hyper.a_noise + 0.5 * obs_counts
+            )
+            sigma2 = jnp.maximum(sigma2, tiny)
+    else:
+        tau = jnp.maximum(hyper.fixed_noise_precision, tiny)
+        sigma2 = jnp.full((D,), 1.0 / tau, dtype=dtype)
+
+    if options.sample_loading:
+        counts = jnp.sum(Z.astype(dtype), axis=0)
+        ssq = jnp.sum(G * G, axis=0)
+        if options.per_factor:
+            lambda_g = (hyper.c_loading + 0.5 * counts) / (
+                hyper.d_loading + 0.5 * ssq
+            )
+            lambda_g = jnp.maximum(lambda_g, tiny)
+            lambda_g = jnp.where(active, lambda_g, jnp.ones((), dtype=dtype))
+        else:
+            shared = (hyper.c_loading + 0.5 * jnp.sum(counts)) / (
+                hyper.d_loading + 0.5 * jnp.sum(ssq)
+            )
+            shared = jnp.maximum(shared, tiny)
+            lambda_g = jnp.full((max_factors,), shared, dtype=dtype)
+    else:
+        lambda_g = jnp.full(
+            (max_factors,), hyper.fixed_loading_precision, dtype=dtype
+        )
+
+    return Z, G, X, sigma2, lambda_g, overflow
+
+
 def initialize_state(
     key: jax.Array,
     Y: jax.Array,
@@ -138,11 +285,53 @@ def initialize_state(
     alpha: jax.Array,
     hyper: Hyperparameters,
     options: SamplerOptions,
+    *,
+    init: str = "ibp",
+    init_k: int | None = None,
+    svd_threshold: float = 2.0,
 ) -> NSFAState:
-    """Initialize exactly as the official NSFA sampler, with padded storage."""
+    """Initialize Markov state via ``'ibp'`` prior draw or ``'svd'`` warm start."""
+    if not isinstance(init, str) or init not in ("ibp", "svd"):
+        raise ValueError(f"init must be 'ibp' or 'svd', got {init!r}")
+    if (
+        isinstance(svd_threshold, (bool, np.bool_))
+        or not np.isfinite(svd_threshold)
+        or svd_threshold < 0
+    ):
+        raise ValueError(
+            f"svd_threshold must be finite and >= 0, got {svd_threshold!r}"
+        )
     Y = jnp.asarray(Y)
     D, N = Y.shape
     dtype = Y.dtype
+
+    if init == "svd":
+        if init_k is None:
+            raise ValueError("init='svd' requires an explicit integer init_k")
+        Z, G, X, sigma2, lambda_g, overflow = svd_initialization(
+            Y,
+            observed_mask,
+            init_k,
+            max_factors,
+            hyper,
+            options,
+            svd_threshold=svd_threshold,
+        )
+        return NSFAState(
+            G=G,
+            Z=Z,
+            X=X,
+            sigma2=sigma2,
+            lambda_g=lambda_g,
+            alpha=jnp.asarray(alpha, dtype=dtype),
+            d_loading=hyper.d_loading,
+            b_noise=hyper.b_noise,
+            Y=jnp.where(observed_mask, Y, 0.0),
+            overflow=overflow,
+        )
+
+    if init_k is not None:
+        raise ValueError("init_k can only be specified when init='svd'")
     key_z, key_g, key_x, key_noise, key_loading = jax.random.split(key, 5)
 
     Z, overflow = ibp_initialization(key_z, D, alpha, max_factors)
@@ -347,11 +536,10 @@ def _sweep(state, key, Y_original, observed_mask, hyper, options):
 @partial(jax.jit, static_argnames=("options",))
 def _run_burn_impl(state, keys, Y, observed_mask, hyper, options):
     def body(state, key):
-        state, _ = _sweep(state, key, Y, observed_mask, hyper, options)
-        return state, None
+        state, draws = _sweep(state, key, Y, observed_mask, hyper, options)
+        return state, (draws[2], draws[3])
 
-    state, _ = jax.lax.scan(body, state, keys)
-    return state
+    return jax.lax.scan(body, state, keys)
 
 
 @partial(jax.jit, static_argnames=("options",))
@@ -494,6 +682,9 @@ def GS_NSFA(
     add_noise_to_mv: bool = True,
     proposal_pi: float = 0.1,
     proposal_scale: float = 1.0,
+    init: str = "ibp",
+    init_k: int | None = None,
+    svd_threshold: float = 2.0,
     seed: int | None = None,
     verbose: bool = True,
 ) -> dict:
@@ -542,6 +733,29 @@ def GS_NSFA(
             "learn_loading_scale requires sampled per-factor precisions"
         )
 
+    if not isinstance(init, str) or init not in ("ibp", "svd"):
+        raise ValueError(f"init must be 'ibp' or 'svd', got {init!r}")
+    if (
+        isinstance(svd_threshold, (bool, np.bool_))
+        or not np.isfinite(svd_threshold)
+        or svd_threshold < 0
+    ):
+        raise ValueError(
+            f"svd_threshold must be finite and >= 0, got {svd_threshold!r}"
+        )
+    if init == "ibp":
+        if init_k is not None:
+            raise ValueError("init_k can only be specified when init='svd'")
+    else:
+        if init_k is None:
+            raise ValueError("init='svd' requires an explicit integer init_k")
+        init_k = _integer("init_k", init_k, 0)
+        if init_k > max_factors:
+            raise ValueError(
+                f"init_k ({init_k}) exceeds max_factors ({max_factors}); "
+                "increase max_factors"
+            )
+
     dtype = jnp.float32
     Y_public = jnp.asarray(Y, dtype=dtype)
     if Y_public.ndim != 2 or min(Y_public.shape) < 1:
@@ -549,6 +763,10 @@ def GS_NSFA(
     if not bool(jnp.isfinite(Y_public).all()):
         raise ValueError("Y must contain only finite values")
     N, D = Y_public.shape
+    if init == "svd" and init_k > min(N, D):
+        raise ValueError(
+            f"init_k must be <= min(N, D) = {min(N, D)}, got {init_k}"
+        )
     Y_internal = Y_public.T
 
     if observed_mask is None:
@@ -606,8 +824,12 @@ def GS_NSFA(
         jnp.asarray(alpha, dtype=dtype),
         hyper,
         options,
+        init=init,
+        init_k=init_k,
+        svd_threshold=svd_threshold,
     )
     _audit_state(state, 0)
+    K_init = int(jnp.sum(jnp.any(state.Z, axis=0), dtype=jnp.int32))
 
     burn_sizes = _chunk_sizes(burn_in, D, max_factors)
     keep_sizes = _chunk_sizes(n_iter - burn_in, D, max_factors)
@@ -650,6 +872,8 @@ def GS_NSFA(
     acceptance_keep = np.empty((n_keep,), dtype=np.int32)
     pred_mse_keep = np.empty((n_keep,), dtype=np.float32)
     pred_loglik_keep = np.empty((n_keep,), dtype=np.float32)
+    K_burn_trace = np.empty((burn_in,), dtype=np.int32)
+    alpha_burn_trace = np.empty((burn_in,), dtype=np.float32)
     K_trace = np.empty((n_iter - burn_in,), dtype=np.int32)
     alpha_trace = np.empty((n_iter - burn_in,), dtype=np.float32)
     move_totals = np.zeros((len(MOVE_DIAGNOSTIC_NAMES),), dtype=np.int64)
@@ -662,7 +886,7 @@ def GS_NSFA(
     t_start = time.perf_counter()
 
     for size in burn_sizes:
-        state = _run_burn_impl(
+        state, burn_traces = _run_burn_impl(
             state,
             keys[start : start + size],
             Y_internal,
@@ -670,6 +894,8 @@ def GS_NSFA(
             hyper,
             options=options,
         )
+        K_burn_trace[start : start + size] = np.asarray(burn_traces[0])
+        alpha_burn_trace[start : start + size] = np.asarray(burn_traces[1])
         start += size
         _audit_state(state, start)
         if verbose and start - last_report >= report:
@@ -741,6 +967,9 @@ def GS_NSFA(
         "birth_acceptances": acceptance_keep,
         "predictive_mse": pred_mse_keep,
         "predictive_log_likelihood": pred_loglik_keep,
+        "K_init": K_init,
+        "K_burn_trace": K_burn_trace,
+        "alpha_burn_trace": alpha_burn_trace,
         "K_trace": K_trace,
         "alpha_trace": alpha_trace,
         "move_counts": move_counts,
