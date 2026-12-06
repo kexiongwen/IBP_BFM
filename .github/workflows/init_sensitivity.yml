@@ -33,6 +33,21 @@ on:
         required: false
         default: "8"
         type: string
+      scenarios:
+        description: 'JSON list of scenarios, e.g. ["demo1","demo2"] or ["demo2"]'
+        required: false
+        default: '["demo1","demo2"]'
+        type: string
+      init_tags:
+        description: 'JSON list of init tags, e.g. ["ibp","svd"] or ["svd"]'
+        required: false
+        default: '["ibp","svd"]'
+        type: string
+      output_subdir:
+        description: "Output directory under results/ on the report branch"
+        required: false
+        default: "results/init_sensitivity"
+        type: string
 
 permissions:
   contents: write
@@ -62,8 +77,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [demo1, demo2]
-        init_tag: [ibp, svd]
+        scenario: ${{ fromJSON(inputs.scenarios || '["demo1","demo2"]') }}
+        init_tag: ${{ fromJSON(inputs.init_tags || '["ibp","svd"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -122,18 +137,29 @@ jobs:
         run: |
           python -m demos.run_init_sensitivity summarize \
             --input-dir all_workers \
-            --output-dir results/init_sensitivity
+            --output-dir "${{ inputs.output_subdir || 'results/init_sensitivity' }}"
       - name: Upload combined results artifact
         uses: actions/upload-artifact@v4
         with:
           name: nsfa-init-sensitivity-results
-          path: results/init_sensitivity/
+          path: "${{ inputs.output_subdir || 'results/init_sensitivity' }}/"
           retention-days: 90
       - name: Publish report and plots to results/init-sensitivity branch
         run: |
+          SUBDIR="${{ inputs.output_subdir || 'results/init_sensitivity' }}"
+          rm -rf /tmp/nsfa_publish_bundle
+          cp -r "$SUBDIR" /tmp/nsfa_publish_bundle
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B results/init-sensitivity
-          git add -f results/init_sensitivity/
-          git commit -m "Publish NSFA initialization sensitivity results (run ${{ github.run_number }})"
+          if git ls-remote --exit-code --heads origin results/init-sensitivity >/dev/null 2>&1; then
+            git fetch origin results/init-sensitivity
+            git checkout -B results/init-sensitivity FETCH_HEAD
+          else
+            git checkout -B results/init-sensitivity
+          fi
+          rm -rf "$SUBDIR"
+          mkdir -p "$(dirname "$SUBDIR")"
+          mv /tmp/nsfa_publish_bundle "$SUBDIR"
+          git add -f "$SUBDIR"
+          git commit -m "Publish NSFA sensitivity results to $SUBDIR (run ${{ github.run_number }})" || echo "No changes to commit"
           git push -f origin results/init-sensitivity

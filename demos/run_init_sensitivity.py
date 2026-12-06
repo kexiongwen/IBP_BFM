@@ -259,6 +259,9 @@ def run_worker(args: argparse.Namespace) -> None:
 
     sigma2_mean = gs.sigma2_hat_.astype(np.float64)
     G_mean = gs.G_hat_.astype(np.float32)
+    g_col_l2_sq_mean = np.einsum(
+        "spk,spk->sk", gs.G_samples_, gs.G_samples_, dtype=np.float64
+    ).mean(axis=0).astype(np.float32)
     G_mean64 = G_mean.astype(np.float64)
     Sigma_plugin = G_mean64 @ G_mean64.T + np.diag(sigma2_mean)
     Sigma_mc = gs.Sigma_mean_
@@ -340,6 +343,7 @@ def run_worker(args: argparse.Namespace) -> None:
         out_dir / f"{stem}_arrays.npz",
         G_init=G_init,
         G_mean=G_mean,
+        g_col_l2_sq_mean=g_col_l2_sq_mean,
         sigma2_mean=sigma2_mean.astype(np.float32),
         Sigma_mc=Sigma_mc.astype(np.float32),
         K_full_trace=k_full,
@@ -541,6 +545,44 @@ def _plot_scenario_figures(scenario: str, entries: list[tuple[dict, dict]], out_
     fig.savefig(out_dir / f"{scenario}_covariance_heatmaps.png", bbox_inches="tight")
     plt.close(fig)
 
+    # 5. Posterior loading structure & squared column norms
+    fig, axes = plt.subplots(
+        len(entries), 2, figsize=(14.5, 3.3 * len(entries)),
+        constrained_layout=True, squeeze=False,
+    )
+    for row_idx, (m, arr) in enumerate(entries):
+        G_mean = arr["G_mean"]
+        max_f = G_mean.shape[1]
+        lim = max(float(np.abs(G_mean).max()), 1e-6)
+        im = axes[row_idx, 0].imshow(
+            G_mean.T, aspect="auto", interpolation="nearest",
+            cmap="RdBu_r", vmin=-lim, vmax=lim,
+        )
+        axes[row_idx, 0].set_title(f"{m['label']} — Posterior mean of G (unaligned)", loc="left")
+        axes[row_idx, 0].set_xlabel("variable index j")
+        axes[row_idx, 0].set_ylabel("storage slot")
+        axes[row_idx, 0].grid(False)
+        fig.colorbar(im, ax=axes[row_idx, 0], pad=0.01, shrink=0.9)
+
+        col_sq = (
+            arr["g_col_l2_sq_mean"]
+            if "g_col_l2_sq_mean" in arr
+            else np.sum(G_mean.astype(np.float64) ** 2, axis=0)
+        )
+        slots = np.arange(1, max_f + 1)
+        color = PALETTE.get(m["init_tag"], "#2f6fd0")
+        axes[row_idx, 1].bar(slots, col_sq, width=0.82, color=color)
+        axes[row_idx, 1].set_title(
+            f"{m['label']} — Posterior mean of ||G_(:,k)||_2^2", loc="left"
+        )
+        axes[row_idx, 1].set_xlabel("storage slot")
+        axes[row_idx, 1].set_ylabel(r"mean $\|G_{\cdot k}\|_2^2$")
+        axes[row_idx, 1].set_xlim(0.25, max_f + 0.75)
+
+    fig.suptitle(f"Posterior Loading Structure — {spec['title']}", fontweight="bold", y=1.03)
+    fig.savefig(out_dir / f"{scenario}_posterior_loadings.png", bbox_inches="tight")
+    plt.close(fig)
+
 
 def run_summarize(args: argparse.Namespace) -> None:
     in_dir = Path(args.input_dir)
@@ -618,6 +660,8 @@ def run_summarize(args: argparse.Namespace) -> None:
             f"![{scenario} metrics comparison]({scenario}_metrics_comparison.png)",
             "",
             f"![{scenario} covariance heatmaps]({scenario}_covariance_heatmaps.png)",
+            "",
+            f"![{scenario} posterior loadings]({scenario}_posterior_loadings.png)",
             "",
         ])
 
