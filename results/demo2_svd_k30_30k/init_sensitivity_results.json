@@ -1,0 +1,98 @@
+{
+  "scenarios": {
+    "demo2": {
+      "title": "Demo 2 (Random sparse, heteroscedastic, n=100, p=1000, r=5)",
+      "multichain_rhat": null,
+      "runs": [
+        {
+          "scenario": "demo2",
+          "scenario_title": "Demo 2 (Random sparse, heteroscedastic, n=100, p=1000, r=5)",
+          "init_tag": "svd",
+          "label": "SVD K0=30",
+          "init_kwargs": {
+            "init": "svd",
+            "init_k": 30,
+            "svd_threshold": 2.0
+          },
+          "seed": 2026,
+          "r_true": 5,
+          "max_factors": 80,
+          "n_iter": 30000,
+          "burn_in": 20000,
+          "thin": 10,
+          "cov_ess_stride": 8,
+          "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.43",
+          "backend": "cpu",
+          "devices": [
+            "cpu:0"
+          ],
+          "K_init": 30,
+          "first_hit_r_true_sweep": 104,
+          "K_mean": 5.348,
+          "K_median": 5.0,
+          "K_ci": [
+            5.0,
+            7.0
+          ],
+          "prob_K_eq_r": 0.715,
+          "rel_fro_mc": 0.43067521422324867,
+          "rel_fro_plugin": 0.4286877036268278,
+          "noise_mae": 0.06794489511641233,
+          "noise_corr": 0.9464138679184968,
+          "principal_cosines": [
+            0.9978033301824378,
+            0.9941628437443276,
+            0.9935541396031204,
+            0.9905880362463501,
+            0.9894988726516633
+          ],
+          "min_principal_cosine": 0.9894988726516633,
+          "mean_principal_cosine": 0.9931214444855799,
+          "support": {
+            "tp": 205567,
+            "fp": 137676,
+            "fn": 5831,
+            "tn": 150426,
+            "fdr": 0.4011035913332537,
+            "fndr": 0.03731672821057617
+          },
+          "K_ess": 2172.2687278365006,
+          "K_ess_per_sec": 12.779388919387141,
+          "alpha_ess": 8290.253953082925,
+          "cov_ess": {
+            "mean": 343.92279431935503,
+            "median": 89.95723144407228,
+            "min": 3.676917835581872,
+            "max": 1222.7710806665868,
+            "q25": 32.27140459482333,
+            "q75": 822.0763877112773,
+            "n_pairs": 7875
+          },
+          "effective_move_acc": 0.004191002587014141,
+          "k_change_rate": 0.2969,
+          "move_counts": {
+            "proposals": 10000000,
+            "acceptances": 8996113,
+            "nonempty_proposals": 1008112,
+            "accepted_births": 2084,
+            "accepted_deaths": 2084,
+            "accepted_replacements": 57,
+            "accepted_noops": 8991888,
+            "sweeps": 10000,
+            "k_changed_sweeps": 2969
+          },
+          "timings": {
+            "initialization_sec": 0.6894038860000009,
+            "compilation_sec": 12.156914300000004,
+            "sampling_sec": 605.799884948,
+            "burn_in_sampling_sec": 435.817677733,
+            "posterior_sampling_sec": 169.982206625,
+            "diagnostics_and_output_sec": 0.01904728600004546,
+            "total_sec": 618.665258321
+          },
+          "wall_sec": 618.716337315
+        }
+      ]
+    }
+  }
+}
