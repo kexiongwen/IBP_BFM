@@ -4,7 +4,13 @@ import numpy as np
 
 from ._factor_scores import sample_factor_scores
 from ._posterior import montecarlo_sigma_mean
-from .GS_NSFA import GS_NSFA
+from .GS_NSFA import (
+    GS_NSFA,
+    _DEFAULT_GAUSSIAN_K,
+    _DEFAULT_INIT_SEED,
+    _require_complete_data,
+    _validate_init,
+)
 
 __all__ = ["GibbsNSFA"]
 
@@ -30,12 +36,13 @@ class GibbsNSFA:
         thin=1,
         center=True,
         init="ibp",
-        init_k=None,
-        svd_threshold=2.0,
+        gaussian_k=_DEFAULT_GAUSSIAN_K,
+        init_seed=_DEFAULT_INIT_SEED,
         seed=None,
         verbose=True,
         **sampler_kwargs,
     ):
+        _validate_init(init)
         self.max_factors = max_factors
         self.alpha = alpha
         self.n_iter = n_iter
@@ -43,8 +50,8 @@ class GibbsNSFA:
         self.thin = thin
         self.center = center
         self.init = init
-        self.init_k = init_k
-        self.svd_threshold = svd_threshold
+        self.gaussian_k = gaussian_k
+        self.init_seed = init_seed
         self.seed = seed
         self.verbose = verbose
         self.sampler_kwargs = dict(sampler_kwargs)
@@ -60,7 +67,8 @@ class GibbsNSFA:
         they do not contribute to centering or parameter inference. When
         ``center=True``, every feature must have at least one observed entry.
         Use ``center=False`` with an externally specified zero-mean model to
-        fit a feature with no observations.
+        fit a feature with no observations. Both ``init="ppca"`` and
+        ``init="gaussian"`` require complete data, with or without centering.
         """
         Y = np.asarray(Y, dtype=np.float64)
         if Y.ndim != 2 or min(Y.shape) < 1 or not np.isfinite(Y).all():
@@ -69,6 +77,8 @@ class GibbsNSFA:
             observed_mask = np.asarray(observed_mask, dtype=bool)
             if observed_mask.shape != Y.shape:
                 raise ValueError("observed_mask must have the same shape as Y")
+            if self.init != "ibp":
+                _require_complete_data(self.init, Y, observed_mask)
         self.n_samples_, self.n_features_in_ = Y.shape
         if self.center:
             if observed_mask is None:
@@ -99,8 +109,8 @@ class GibbsNSFA:
             thin=self.thin,
             alpha=self.alpha,
             init=self.init,
-            init_k=self.init_k,
-            svd_threshold=self.svd_threshold,
+            gaussian_k=self.gaussian_k,
+            init_seed=self.init_seed,
             seed=self.seed,
             verbose=self.verbose,
             **self.sampler_kwargs,

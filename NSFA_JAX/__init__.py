@@ -8,14 +8,21 @@ from .birth_sample import (
 )
 from .eta_sample import eta_sample
 from .gibbs import GibbsNSFA
-from .GS_NSFA import GS_NSFA, ibp_initialization, initialize_state, svd_initialization
+from .GS_NSFA import (
+    GS_NSFA,
+    gaussian_initialization,
+    ibp_initialization,
+    initialize_state,
+    ppca_initialization,
+)
 from .ZG_sample import ZG_conditional, sample_ZG_row
 
 __all__ = [
     "GS_NSFA",
     "GibbsNSFA",
     "ibp_initialization",
-    "svd_initialization",
+    "ppca_initialization",
+    "gaussian_initialization",
     "initialize_state",
     "ZG_conditional",
     "sample_ZG_row",

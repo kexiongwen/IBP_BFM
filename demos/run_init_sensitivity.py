@@ -1,7 +1,7 @@
 """Parallel worker and summary aggregator for NSFA initialization sensitivity.
 
-Compares ``init="ibp"`` against ``init="svd"`` (default ``init_k=30``) on both
-Demo 1 and Demo 2. Designed for multi-machine execution in GitHub Actions: each
+Compares IBP, PPCA and Gaussian starts on Demo 1 and Demo 2.
+Designed for multi-machine execution in GitHub Actions: each
 matrix job runs ``worker`` for one ``(scenario, init_tag)`` pair, and a final
 ``summarize`` job merges artifacts, computes cross-chain split-Rhat, renders
 comparison plots, and writes a Markdown report (suitable for
@@ -59,8 +59,12 @@ plt.rcParams.update({
 
 PALETTE = {
     "ibp": "#2f6fd0",
-    "svd": "#d35400",
+    "ppca": "#d35400",
+    "gaussian": "#16856b",
 }
+
+# Label and seed offset for independent chains, as in the Colab notebook.
+INIT_SPECS = {"ibp": ("IBP prior", 0), "ppca": ("PPCA", 1), "gaussian": ("Gaussian", 2)}
 
 
 def make_demo1(seed: int = 1):
@@ -94,26 +98,12 @@ SCENARIO_SPECS = {
     "demo1": {
         "title": "Demo 1 (Overlapping blocks, homoscedastic, n=100, p=1956, r=5)",
         "generator": lambda: make_demo1(1),
-        "default_max_factors": 80,
     },
     "demo2": {
         "title": "Demo 2 (Random sparse, heteroscedastic, n=100, p=1000, r=5)",
         "generator": lambda: make_demo2(2),
-        "default_max_factors": 80,
     },
 }
-
-
-def init_spec_from_tag(init_tag: str, svd_k0: int, svd_threshold: float) -> tuple[str, dict, int]:
-    if init_tag == "ibp":
-        return "IBP prior", {"init": "ibp"}, 0
-    if init_tag == "svd":
-        return (
-            f"SVD K0={svd_k0}",
-            {"init": "svd", "init_k": svd_k0, "svd_threshold": svd_threshold},
-            1,
-        )
-    raise ValueError(f"Unsupported init_tag: {init_tag!r} (expected 'ibp' or 'svd')")
 
 
 def covariance_support_metrics(Sigma_estimate, Sigma_truth, threshold=0.1):
@@ -206,10 +196,11 @@ def run_worker(args: argparse.Namespace) -> None:
     spec = SCENARIO_SPECS[args.scenario]
     X_obs, B_0, s2_true, Sig_true = spec["generator"]()
     r_true = B_0.shape[1]
-    max_factors = args.max_factors or max(spec["default_max_factors"], args.svd_k0 + 30)
-    label, init_kwargs, seed_offset = init_spec_from_tag(
-        args.init_tag, args.svd_k0, args.svd_threshold
-    )
+    max_factors = args.max_factors
+    label, seed_offset = INIT_SPECS[args.init_tag]
+    init_kwargs = {"init": args.init_tag}
+    if args.init_tag == "gaussian":
+        init_kwargs.update(gaussian_k=args.gaussian_k, init_seed=args.init_seed)
     chain_seed = args.sampler_seed + seed_offset
 
     # Capture Sweep-0 initial loading matrix G0 for visual inspection
@@ -404,7 +395,7 @@ def _plot_scenario_figures(scenario: str, entries: list[tuple[dict, dict]], out_
         lim = max(float(np.abs(G0[:, :c_end]).max()), 1.0)
         z0 = G0 != 0
         k0 = m["K_init"]
-        act_density = float(z0[:, :max(k0, 1)].mean()) if k0 > 0 else 0.0
+        act_density = float(z0[:, z0.any(axis=0)].mean()) if k0 > 0 else 0.0
         ax.imshow(G0[:, :c_end], aspect="auto", cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
         ax.set_title(f"{m['label']} (Sweep 0)\nK_init={k0}, active density={act_density:.0%}", loc="left")
         ax.set_xlabel(f"first {c_end} slots")
@@ -601,9 +592,9 @@ def run_summarize(args: argparse.Namespace) -> None:
             arr = {k: data[k] for k in data.files}
         grouped.setdefault(m["scenario"], []).append((m, arr))
 
-    order = {"ibp": 0, "svd": 1}
+    order = {tag: i for i, tag in enumerate(INIT_SPECS)}
     report_lines = [
-        "# NSFA Initialization Sensitivity Report (`IBP prior` vs `SVD K0=30`)",
+        "# NSFA Initialization Sensitivity Report",
         "",
     ]
     file_only_figures: dict[str, list[str]] = {}
@@ -643,7 +634,7 @@ def run_summarize(args: argparse.Namespace) -> None:
             med_c = f"{rhat['probe_cov_rhat_median']:.4f}" if rhat["probe_cov_rhat_median"] is not None else "n/a"
             max_c = f"{rhat['probe_cov_rhat_max']:.4f}" if rhat["probe_cov_rhat_max"] is not None else "n/a"
             report_lines.append(
-                f"- **Cross-initialization split-Rhat (2 chains)**: "
+                f"- **Cross-initialization split-Rhat ({len(entries)} chains)**: "
                 f"`K = {rhat['K_rhat']:.4f}`, `alpha = {rhat['alpha_rhat']:.4f}`, "
                 f"`mean(sigma2) = {rhat['mean_sigma2_rhat']:.4f}`, "
                 f"`probe Sigma_ij median = {med_c}` (`max = {max_c}`)"
@@ -698,10 +689,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     pw = sub.add_parser("worker", help="Run one (scenario, init_tag) MCMC chain")
     pw.add_argument("--scenario", choices=sorted(SCENARIO_SPECS), required=True)
-    pw.add_argument("--init-tag", choices=("ibp", "svd"), required=True)
-    pw.add_argument("--svd-k0", type=int, default=30)
-    pw.add_argument("--svd-threshold", type=float, default=2.0)
-    pw.add_argument("--max-factors", type=int, default=None)
+    pw.add_argument("--init-tag", choices=tuple(INIT_SPECS), required=True)
+    pw.add_argument("--gaussian-k", type=int, default=50)
+    pw.add_argument("--init-seed", type=int, default=2026)
+    pw.add_argument("--max-factors", type=int, default=128)
     pw.add_argument("--n-iter", type=int, default=20000)
     pw.add_argument("--burn-in", type=int, default=10000)
     pw.add_argument("--thin", type=int, default=10)

@@ -119,7 +119,49 @@ The binary matrix \(Z\) follows a one-parameter IBP prior. For a row of length \
 - New feature count: \(\operatorname{Poisson}(\alpha/D)\).
 - All Gamma distributions use **shape-rate** parameterization.
 
-Default initialization (`init="ibp"`) follows the original NSFA MATLAB implementation: sequential IBP generation, Gaussian active loadings and scores, and prior draws for sampled hyperparameters. An optional thresholded SVD warm start (`init="svd"`, with explicit `init_k` and `svd_threshold`) is also available for initialization-sensitivity studies.
+## Initialization
+
+Both `GibbsNSFA` and `GS_NSFA` accept three starts. They use the same Gibbs and MH updates after initialization.
+
+| `init` | Initial state | Partial observations |
+| --- | --- | --- |
+| `"ibp"` (default) | Sequential IBP support, Gaussian active loadings and scores, and prior draws for sampled hyperparameters | Supported |
+| `"ppca"` | Unrotated probabilistic PCA loadings and a conditional draw of factor scores | Complete data only |
+| `"gaussian"` | Independent standard normal loadings and a conditional draw of factor scores | Complete data only |
+
+### Gaussian initialization
+
+```python
+model = GibbsNSFA(
+    max_factors=128, init="gaussian", gaussian_k=50, init_seed=2026, seed=2025,
+).fit(Y)
+print(model.raw_output_["K_init"])
+```
+
+The first `gaussian_k` columns of `G` are independent standard normal draws. The remaining columns are zero and the support is `Z = (G != 0)`. The default count is 50, independent of the data rank. Choose `1 <= gaussian_k <= max_factors` and leave room for births.
+
+Loading precisions and residual variances start at **1** and are updated from the first sweep. With `sample_loading=False` or `sample_noise=False`, the corresponding quantity stays at `fixed_loading_precision` or `1 / fixed_noise_precision` throughout, including initialization.
+
+`init_seed` controls the NumPy draw of the active loading block before padding. Changing `max_factors` alone preserves these loadings. The sampler's `seed` controls the initial score draw conditional on the data, loadings and residual variances, then the subsequent sweeps. Both `gaussian_k` and `init_seed` apply only to the Gaussian start.
+
+### PPCA initialization
+
+Use the data from the quick start above.
+
+```python
+model = GibbsNSFA(max_factors=80, init="ppca", seed=2025).fit(Y)
+print(model.raw_output_["K_init"])
+```
+
+PPCA uses a float64 thin SVD of the prepared data. It keeps `q = min(50, r - 1)` axes, where `r` is the number of singular values above `max(N, D) * eps(float32) * d_max`. The numerical rank must be at least two.
+
+For eigenvalues `d² / N`, the initial noise variance is the sum of discarded eigenvalues divided by `D - q`, including implicit zeros when `D > N`. Each retained principal axis is scaled by the square root of its eigenvalue minus this variance, floored at zero. PPCA applies no loading threshold. The support is exactly `G != 0`, so a tied eigenvalue can leave fewer than `q` active factors. Unused slots stay zero at initialization.
+
+The first score draw uses the Gaussian conditional given the data, loadings, and noise variances. With `sample_noise=False`, the loadings still use the PPCA estimate and the score draw uses the configured fixed variance. The sampler's `seed` controls this draw and the subsequent sweeps through separate random keys.
+
+Choose `max_factors` large enough for `q` and leave room for births. The sampler raises an error if `q` exceeds capacity. The example uses 80 slots for the quick-start data.
+
+When trying PPCA on the two demo datasets, start with `max_factors=128`. In a short CPU run with `center=False` and `seed=2025`, both datasets started with 50 dense factors. The notebooks' original capacities of 64 and 50 overflowed during the first sweep. With 128 slots, both runs completed 30 sweeps. Longer runs may still require more space.
 
 ## Sampling options
 
@@ -136,7 +178,8 @@ The defaults sample diagonal noise variances, per-factor loading precisions, and
 | `learn_loading_scale=True` | Sample the hierarchical loading rate |
 | `proposal_pi=0` | Use the original prior-only Poisson feature proposal |
 | `proposal_pi=0.1` | Use the accelerated singleton mixture proposal (default) |
-| `init="svd", init_k=K0` | Warm-start from a rank-`K0` thresholded SVD (`svd_threshold=2.0`) |
+| `init="ppca"` | Use probabilistic PCA on complete data |
+| `init="gaussian"` | Draw Gaussian loadings on complete data with `gaussian_k=50` and `init_seed=2026` by default |
 
 `proposal_pi` must remain in `[0, 1)` after float32 conversion.
 
@@ -171,7 +214,7 @@ A larger capacity increases compilation, memory, and linear-algebra costs.
 
 ## Missing values
 
-Pass an `observed_mask` with the same shape as `Y`; `True` means observed.
+Pass an `observed_mask` with the same shape as `Y`. A `True` entry means observed. Use the default `init="ibp"` if any entries are missing. PPCA and Gaussian starts accept an omitted mask or an all-`True` mask.
 
 ```python
 model = GibbsNSFA(max_factors=20, seed=2025)
@@ -223,6 +266,7 @@ Chain diagnostics describe Monte Carlo precision for the observed trace. They do
 NSFA_JAX/
 ├── GS_NSFA.py          # Functional driver, initialization, and compiled scans
 ├── gibbs.py            # sklearn-style GibbsNSFA estimator
+├── _ppca.py            # PPCA loadings and initial noise variance
 ├── ZG_sample.py        # Collapsed elementwise Z/G updates
 ├── birth_sample.py     # MH factor birth, death, and replacement
 ├── eta_sample.py       # Latent-score conditional draws
