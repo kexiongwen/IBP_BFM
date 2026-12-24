@@ -3,7 +3,7 @@
 import jax
 import jax.numpy as jnp
 
-from .ZG_sample import _active_column_index, sample_ZG_row
+from .ZG_sample import _active_column_index, _sample_ZG_row, _zg_random_inputs
 
 __all__ = [
     "MOVE_DIAGNOSTIC_NAMES",
@@ -115,6 +115,74 @@ def _singleton_factor_draw(
     return mean + standard_deviation * noise
 
 
+def _count_terms(gamma, proposal_pi, proposal_scale):
+    """Sweep constants in log[p_IBP(k)/q(k)], up to an additive constant."""
+    log_scale = jnp.log(proposal_scale)
+    # The point mass increases q(1) by a factor 1 + pi/((1-pi)*Pois(1)).
+    # Work in log space even for tiny rates and large proposal scales.
+    log_odds = jnp.log(proposal_pi) - jnp.log1p(-proposal_pi)
+    log_ratio = log_odds - jnp.log(gamma) - log_scale + proposal_scale * gamma
+    penalty = jnp.where(proposal_pi == 0, 0.0, jnp.logaddexp(0.0, log_ratio))
+    return log_scale, penalty
+
+
+def _count_correction(knew, k0, terms):
+    # Uniform slot probabilities cancel with labeled IBP multiplicities.
+    log_scale, penalty = terms
+    old_one = jnp.asarray(k0 == 1, dtype=jnp.int32)
+    new_one = jnp.asarray(knew == 1, dtype=jnp.int32)
+    return (k0 - knew) * log_scale + (old_one - new_one) * penalty
+
+
+def _likelihood_change(old_ss, new_ss, sigma2, rss, n):
+    """Difference of two collapsed log likelihoods with a common residual."""
+    lo = sigma2 + jnp.minimum(old_ss, new_ss)
+    hi = sigma2 + jnp.maximum(old_ss, new_ss)
+    diff = jnp.abs(new_ss - old_ss)
+    # log1p retains changes much smaller than the noise variance. If the
+    # ratio overflows, the difference of the two logs is well conditioned.
+    log_ratio = jnp.log1p(diff / lo)
+    log_ratio = jnp.where(jnp.isfinite(log_ratio), log_ratio, jnp.log(hi) - jnp.log(lo))
+    # Normalize first to keep small, similarly scaled energies out of the
+    # subnormal range. For huge RSS/lo multiply by the bounded fraction first.
+    scaled = rss / lo
+    fraction = diff / hi
+    quadratic = jnp.where(jnp.isfinite(scaled), scaled * fraction, (rss * fraction) / lo)
+    change = 0.5 * (quadratic - n * log_ratio)
+    return jnp.where(new_ss >= old_ss, change, -change)
+
+
+def _singleton_bound(k0, sigma2, rss, n, correction, log_u):
+    """Upper bound for a 0 -> 1 move, and whether to use the factorization."""
+    # The log likelihood peaks at v* = max(sigma2, RSS/n). Its increase
+    # above the null is n/2 * (h - log1p(h)), h = max(RSS/(n*sigma2)-1, 0).
+    peak_ss = jnp.maximum(rss / n - sigma2, 0.0)
+    h = peak_ss / sigma2
+    gain = (0.5 * n) * (h - jnp.log1p(h))
+    upper = gain + correction
+    # When the decision is close or ill-scaled, use the direct likelihood
+    # difference. This guard only disables the shortcut. The nonnegative
+    # loss in the full comparison makes the bound hold in floating point.
+    scale = n * (1 + h) + jnp.abs(correction)
+    guard = 8 * jnp.finfo(upper.dtype).eps * scale
+    usable = (
+        (k0 == 0) & (upper < 0) & jnp.isfinite(upper) & jnp.isfinite(log_u)
+        & (jnp.abs(upper - log_u) > guard)
+    )
+    return peak_ss, upper, usable
+
+
+def _singleton_accept(g, old_ss, sigma2, rss, n, correction, log_u, bound):
+    peak_ss, upper, usable = bound
+    # For the bounded path, subtract the loss relative to the peak. Using
+    # the same upper and uniform as the screen makes early rejection exact.
+    change = _likelihood_change(
+        jnp.where(usable, peak_ss, old_ss), g * g, sigma2, rss, n
+    )
+    ratio = jnp.where(usable, upper + jnp.minimum(change, 0.0), correction + change)
+    return log_u < ratio
+
+
 def birth_log_acceptance(
     g: jax.Array,
     current_g: jax.Array,
@@ -127,16 +195,13 @@ def birth_log_acceptance(
     proposal_scale: jax.Array,
 ) -> jax.Array:
     """Full collapsed-MH log acceptance ratio, before the log-uniform draw."""
-    result = collapsed_log_likelihood(g, residual, sigma2_d)
-    result = result - collapsed_log_likelihood(current_g, residual, sigma2_d)
-    result = result + poisson_logpmf(knew, gamma)
-    result = result - proposal_logpmf(knew, gamma, proposal_pi, proposal_scale)
-    result = result - poisson_logpmf(k0, gamma)
-    # Uniform subset selection is reversible because the eligible set is
-    # unchanged by replacement. Its cardinality-dependent subset probabilities
-    # cancel against the same multiplicities in the exchangeable labeled-slot
-    # representation of the IBP prior; only the count prior/proposal ratio remains.
-    return result + proposal_logpmf(k0, gamma, proposal_pi, proposal_scale)
+    terms = _count_terms(gamma, proposal_pi, proposal_scale)
+    residual = jnp.asarray(residual)
+    change = _likelihood_change(
+        jnp.sum(jnp.square(current_g)), jnp.sum(jnp.square(g)), sigma2_d,
+        jnp.sum(residual * residual), residual.size,
+    )
+    return change + _count_correction(knew, k0, terms)
 
 
 def _woodbury_factor_draw(
@@ -169,6 +234,14 @@ def _woodbury_factor_draw(
     gt_rhs = jnp.sum(g[:, None] * rhs, axis=0, keepdims=True)
     draw = rhs - (tau / (1.0 + tau * s)) * g[:, None] * gt_rhs
     return jnp.where(selected[:, None], draw, jnp.zeros((), dtype=dtype))
+
+
+def _sample_birth_counts(key, D, gamma, proposal_pi, proposal_scale):
+    """Independent mixture draws, with no dependence on row membership."""
+    key_base, key_spike = jax.random.split(key)
+    base = jax.random.poisson(key_base, proposal_scale * gamma, (D,), jnp.int32)
+    spike = jax.random.bernoulli(key_spike, proposal_pi, (D,))
+    return jnp.where(spike, jnp.int32(1), base)
 
 
 def birth_death_row(
@@ -205,18 +278,25 @@ def birth_death_row(
     ``MOVE_DIAGNOSTIC_NAMES``. Nonempty proposals exclude only ``0 -> 0``;
     births and deaths count accepted increases and decreases in factor count.
     """
-    D, M = G.shape
-    dtype = Y.dtype
-    (
-        key_base,
-        key_spike,
-        key_lambda,
-        key_g,
-        key_accept,
-        key_zero,
-        key_one,
-        key_slots,
-    ) = jax.random.split(key, 8)
+    gamma = alpha / G.shape[0]
+    key_count, key_move = jax.random.split(key)
+    knew = _sample_birth_counts(key_count, 1, gamma, proposal_pi, proposal_scale)[0]
+    return _birth_death_row(
+        key_move, d, X, G, Z, E, column_counts, XX, lambda_g, sigma2,
+        d_loading, c_loading, knew,
+        _count_terms(gamma, proposal_pi, proposal_scale),
+        sample_loading=sample_loading, per_factor=per_factor,
+        return_diagnostics=return_diagnostics,
+    )
+
+
+def _birth_death_row(
+    key, d, X, G, Z, E, column_counts, XX, lambda_g, sigma2,
+    d_loading, c_loading, knew, count_terms,
+    *, sample_loading, per_factor, return_diagnostics,
+):
+    M = G.shape[1]
+    dtype = E.dtype
 
     active = column_counts > 0
     singleton = (column_counts == 1) & Z[d]
@@ -224,10 +304,6 @@ def birth_death_row(
     k0 = jnp.sum(singleton).astype(jnp.int32)
     available = jnp.sum(eligible).astype(jnp.int32)
 
-    gamma = alpha / D
-    base = jax.random.poisson(key_base, proposal_scale * gamma, (), jnp.int32)
-    use_singleton = jax.random.bernoulli(key_spike, proposal_pi)
-    knew = jnp.where(use_singleton, jnp.asarray(1, jnp.int32), base)
     overflow = knew > available
 
     one = jnp.asarray(1, dtype=jnp.int32)
@@ -242,6 +318,9 @@ def birth_death_row(
         return G, Z, X, lambda_g, XX, column_counts, E[d], overflow, one, one
 
     def propose(_):
+        key_lambda, key_g, key_accept, key_zero, key_one, key_slots = (
+            jax.random.split(key, 6)
+        )
         current_g = jnp.where(singleton, G[d], jnp.zeros((), dtype=dtype))
         residual = jax.lax.cond(
             k0 == 0,
@@ -251,6 +330,10 @@ def birth_death_row(
         )
 
         log_u = jnp.log(jax.random.uniform(key_accept, (), dtype=dtype))
+
+        correction = _count_correction(knew, k0, count_terms)
+        rss = jnp.sum(residual * residual)
+        old_ss = jnp.sum(current_g * current_g)
 
         def cleared_singletons():
             # Eligible columns are zero outside this row. Preserve other rows
@@ -270,20 +353,10 @@ def birth_death_row(
             return G, Z, X, lambda_g, XX, column_counts, E[d], zero
 
         def accept_or_reject(g, apply):
-            # Scalars and padded vectors both use the complete collapsed MH
-            # ratio, including current/proposed count and proposal corrections.
-            log_accept = birth_log_acceptance(
-                g,
-                current_g,
-                residual,
-                sigma2[d],
-                knew,
-                k0,
-                gamma,
-                proposal_pi,
-                proposal_scale,
+            change = _likelihood_change(
+                old_ss, jnp.sum(g * g), sigma2[d], rss, residual.size
             )
-            return jax.lax.cond(log_u < log_accept, apply, reject, operand=None)
+            return jax.lax.cond(log_u < change + correction, apply, reject, None)
 
         def propose_death(_):
             def apply(_):
@@ -295,8 +368,7 @@ def birth_death_row(
 
             return accept_or_reject(jnp.zeros((), dtype=dtype), apply)
 
-        def propose_singleton(_):
-            slot = _random_singleton_slot(key_slots, eligible)
+        def draw_singleton(bound):
             if sample_loading and per_factor:
                 candidate_lambda = jax.random.gamma(
                     key_lambda, c_loading, (), dtype=dtype
@@ -306,6 +378,7 @@ def birth_death_row(
             g = jax.random.normal(key_g, (), dtype=dtype) / jnp.sqrt(candidate_lambda)
 
             def apply(_):
+                slot = _random_singleton_slot(key_slots, eligible)
                 candidate_x = _singleton_factor_draw(key_zero, g, residual, sigma2[d])
                 row_G, row_Z, X_cleared, lambda_cleared, XX_cleared, counts_cleared = (
                     cleared_singletons()
@@ -319,7 +392,17 @@ def birth_death_row(
                 E_new = residual - g * candidate_x
                 return G_new, Z_new, X_new, lambda_new, XX_new, counts_new, E_new, one
 
-            return accept_or_reject(g, apply)
+            accepted = _singleton_accept(
+                g, old_ss, sigma2[d], rss, residual.size, correction, log_u, bound
+            )
+            return jax.lax.cond(accepted, apply, reject, None)
+
+        def propose_singleton(_):
+            bound = _singleton_bound(
+                k0, sigma2[d], rss, residual.size, correction, log_u
+            )
+            _, upper, usable = bound
+            return jax.lax.cond(usable & (log_u >= upper), reject, draw_singleton, bound)
 
         def propose_multiple(_):
             selected = _random_subset(key_slots, eligible, knew)
@@ -423,11 +506,20 @@ def ZG_birth_sweep(
     ordered by ``MOVE_DIAGNOSTIC_NAMES``.
     """
     D = G.shape[0]
+    gamma = alpha / D
+    count_terms = _count_terms(gamma, proposal_pi, proposal_scale)
+    # Alpha is fixed during the row loop. Counts and independent Z/G noise
+    # are drawn up front. Membership, eligibility and capacity stay live.
+    key_counts, key_rows, key_zg = jax.random.split(key, 3)
+    proposed_counts = _sample_birth_counts(
+        key_counts, D, gamma, proposal_pi, proposal_scale
+    )
+    uniforms, normals = _zg_random_inputs(key_zg, G.shape, Y.dtype)
     E = Y - G @ X
     XX = jnp.sum(X * X, axis=1)
     column_counts = jnp.sum(Z, axis=0)
     active_slots, n_active = _active_column_index(column_counts)
-    keys = jax.random.split(key, D)
+    keys = jax.random.split(key_rows, D)
     initial = (
         G,
         Z,
@@ -452,19 +544,17 @@ def ZG_birth_sweep(
         ) = carry
 
         def process(_):
-            key_zg, key_birth = jax.random.split(keys[d])
-            G1, Z1, E1, counts1 = sample_ZG_row(
-                key_zg, d, X0, G0, Z0, E0, counts0, XX0, lambda0, sigma2,
+            G1, Z1, E1, counts1 = _sample_ZG_row(
+                uniforms[d], normals[d], d, X0, G0, Z0, E0, counts0, XX0, lambda0, sigma2,
                 active_columns=(slots0, n_active0),
             )
             (
                 G2, Z2, X2, lambda2, XX2, counts2, row_E,
                 new_overflow, proposed, accepted, row_diagnostics,
             ) = (
-                birth_death_row(
-                    key_birth,
+                _birth_death_row(
+                    keys[d],
                     d,
-                    Y,
                     X0,
                     G1,
                     Z1,
@@ -472,12 +562,11 @@ def ZG_birth_sweep(
                     counts1,
                     XX0,
                     lambda0,
-                    alpha,
                     sigma2,
                     d_loading,
                     c_loading,
-                    proposal_pi,
-                    proposal_scale,
+                    proposed_counts[d],
+                    count_terms,
                     sample_loading=sample_loading,
                     per_factor=per_factor,
                     return_diagnostics=True,

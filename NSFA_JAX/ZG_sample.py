@@ -39,6 +39,15 @@ def ZG_conditional(
     return Lam, mu, log_prior_odds + log_likelihood_ratio
 
 
+def _zg_random_inputs(key, shape, dtype):
+    """Independent inputs indexed by the original storage slot."""
+    key_z, key_g = jax.random.split(key)
+    return (
+        jax.random.uniform(key_z, shape, dtype=dtype),
+        jax.random.normal(key_g, shape, dtype=dtype),
+    )
+
+
 def sample_ZG_row(
     key: jax.Array,
     d: int,
@@ -64,12 +73,22 @@ def sample_ZG_row(
     can provide a current ``active_columns=(slots, count)`` cache, avoiding
     repeated compaction while retaining the original ascending slot order.
     """
-    D, M = G.shape
+    uniforms, normals = _zg_random_inputs(key, (G.shape[1],), E.dtype)
+    return _sample_ZG_row(
+        uniforms, normals, d, X, G, Z, E, column_counts, XX, lambda_g, sigma2,
+        active_columns=active_columns,
+    )
+
+
+def _sample_ZG_row(
+    uniforms, normals, d, X, G, Z, E, column_counts, XX, lambda_g, sigma2,
+    *, active_columns,
+):
+    D = G.shape[0]
     row_G = G[d]
     row_Z = Z[d]
     old_row_Z = row_Z
     row_E = E[d]
-    keys = jax.random.split(key, M)
     # Other rows' membership does not change during this row's Gibbs update.
     # Existing-feature updates cannot empty a globally active column, because
     # they require at least one other row to use it. Only birth/death needs to
@@ -90,9 +109,8 @@ def sample_ZG_row(
                 lambda_g[k], 1.0 / sigma2[d],
             )
             # Bind randomness to the original slot, not its packed index.
-            key_z, key_g = jax.random.split(keys[k])
-            z_new = jax.random.bernoulli(key_z, jax.nn.sigmoid(logit))
-            g_draw = mu + jax.random.normal(key_g, (), e_row.dtype) / jnp.sqrt(Lam)
+            z_new = uniforms[k] < jax.nn.sigmoid(logit)
+            g_draw = mu + normals[k] / jnp.sqrt(Lam)
             g_new = jnp.where(z_new, g_draw, jnp.zeros((), e_row.dtype))
             return (
                 g_row.at[k].set(g_new),
