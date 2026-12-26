@@ -23,6 +23,7 @@ htmlcov/
 
 # Demo output
 demo*_metrics.json
+/simulation_studies/results/
 
 # OS files
 .DS_Store

@@ -227,6 +227,16 @@ model.fit(Y, observed_mask=mask)
 - `Y` must therefore be finite everywhere, including masked positions.
 - With `center=True`, feature offsets use observed entries only; a completely unobserved feature raises an error.
 
+## Section 6.1 simulation studies
+
+See the [IBP simulation guide](simulation_studies/README.md) for the two
+scenarios, PPCA and standard normal starts, paired seeds, checkpointing,
+and covariance ESS, recovery error and runtime summaries.
+
+```bash
+python simulation_studies/run_experiment1_ppca_ibp.py --smoke
+```
+
 ## Demos
 
 Two synthetic scenarios reproduce the data generators used by the CSP_BFM notebooks:

@@ -562,6 +562,14 @@ def _chunk_sizes(total: int, D: int, M: int) -> list[int]:
     return sizes
 
 
+def _timed_chunk(run_chunk, *args):
+    """Time a compiled scan through device completion, before host transfers."""
+    jax.block_until_ready(args)
+    start = time.perf_counter()
+    result = jax.block_until_ready(run_chunk(*args))
+    return result, time.perf_counter() - start
+
+
 @jax.jit
 def _state_is_finite(state: NSFAState):
     arrays = (
@@ -649,6 +657,10 @@ def GS_NSFA(
     data, ``init="ppca"`` uses min(50, rank(Y) - 1) axes and ``init="gaussian"``
     draws ``gaussian_k`` standard normal loading columns using ``init_seed``.
     Both use ``seed`` for the conditional scores and subsequent sweeps.
+
+    ``timings["pure_sampling_sec"]`` sums the synchronized execution times of
+    compiled burn-in and posterior scans. ``timings["sampling_sec"]`` and
+    ``runtime_sec`` also include host transfers, checks and loop overhead.
     """
     t_total = time.perf_counter()
     max_factors = _integer("max_factors", max_factors, 1)
@@ -772,16 +784,17 @@ def GS_NSFA(
     initialization_sec = time.perf_counter() - t_total
 
     t_compile = time.perf_counter()
+    compiled_burn = {}
     for size in sorted(set(burn_sizes)):
-        _run_burn_impl.lower(
+        compiled_burn[size] = _run_burn_impl.lower(
             state, keys[:size], Y_internal, mask_internal, hyper, options=options
         ).compile()
-    compiled_keep = set()
+    compiled_keep = {}
     for size, positions in keep_plan:
         signature = (size, positions.shape[0])
         if signature in compiled_keep:
             continue
-        _run_keep_impl.lower(
+        compiled_keep[signature] = _run_keep_impl.lower(
             state,
             keys[burn_in : burn_in + size],
             Y_internal,
@@ -790,7 +803,6 @@ def GS_NSFA(
             positions,
             options=options,
         ).compile()
-        compiled_keep.add(signature)
     compilation_sec = time.perf_counter() - t_compile
 
     t_allocate = time.perf_counter()
@@ -813,17 +825,19 @@ def GS_NSFA(
     start = 0
     report = max(1, n_iter // 10)
     last_report = 0
+    pure_sampling_sec = 0.0
     t_start = time.perf_counter()
 
     for size in burn_sizes:
-        state, burn_traces = _run_burn_impl(
+        (state, burn_traces), elapsed = _timed_chunk(
+            compiled_burn[size],
             state,
             keys[start : start + size],
             Y_internal,
             mask_internal,
             hyper,
-            options=options,
         )
+        pure_sampling_sec += elapsed
         K_burn_trace[start : start + size] = np.asarray(burn_traces[0])
         alpha_burn_trace[start : start + size] = np.asarray(burn_traces[1])
         start += size
@@ -836,15 +850,17 @@ def GS_NSFA(
     t_posterior = time.perf_counter()
     kept = 0
     for size, positions in keep_plan:
-        state, draws, traces, moves, k_changes, finite = _run_keep_impl(
+        chunk, elapsed = _timed_chunk(
+            compiled_keep[size, positions.shape[0]],
             state,
             keys[start : start + size],
             Y_internal,
             mask_internal,
             hyper,
             positions,
-            options=options,
         )
+        pure_sampling_sec += elapsed
+        state, draws, traces, moves, k_changes, finite = chunk
         Gc, s2c, Kc, ac, pc, cc, msec, llc = (
             np.asarray(value) for value in draws
         )
@@ -918,6 +934,7 @@ def GS_NSFA(
         "initialization_sec": initialization_sec,
         "compilation_sec": compilation_sec,
         "sampling_sec": runtime,
+        "pure_sampling_sec": pure_sampling_sec,
         "burn_in_sampling_sec": burn_sampling_sec,
         "posterior_sampling_sec": posterior_sampling_sec,
         "diagnostics_and_output_sec": time.perf_counter() - t_diagnostics,
