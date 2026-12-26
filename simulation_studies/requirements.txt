@@ -1,4 +1,9 @@
-# Python >= 3.12. For a fresh Linux NVIDIA environment, also install
-# a CUDA-enabled JAX build as described in README.md.
-jax>=0.8.1
+# Minimal dependencies for running simulation_studies/*.py (Python >= 3.12).
+# Run from the repository root for Linux with an NVIDIA T4 or for macOS/Windows.
+#   python -m pip install -r simulation_studies/requirements.txt
+# For a CPU-only Linux environment, use this command instead.
+#   python -m pip install "jax>=0.8.1" "numpy>=1.26"
+
+jax[cuda12]>=0.8.1; sys_platform == "linux"
+jax>=0.8.1; sys_platform != "linux"
 numpy>=1.26
