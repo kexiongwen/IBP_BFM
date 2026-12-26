@@ -6,6 +6,16 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+# Keep the environment PATH for shim placement. Non-interactive macOS shells
+# often omit Homebrew, so make those tools visible to this script only.
+START_PATH="$PATH"
+if [ -x /opt/homebrew/bin/brew ]; then
+  PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+elif [ -x /usr/local/bin/brew ]; then
+  PATH="/usr/local/bin:/usr/local/sbin:$PATH"
+fi
+export PATH
+
 pick_python() {
   if command -v python3 >/dev/null 2>&1; then
     printf '%s\n' python3
@@ -60,21 +70,42 @@ expose_venv_to_base_python() {
   printf '%s\n' "$venv_site" > "$user_site/ibp_bfm_venv.pth"
 }
 
+place_shim() {
+  dest="$1"
+  target="$2"
+  dir="$(dirname "$dest")"
+  if [ -w "$dir" ]; then
+    ln -sfn "$target" "$dest"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo ln -sfn "$target" "$dest"
+  else
+    return 1
+  fi
+}
+
+# Put name on PATH ahead of any existing command, then confirm it resolves.
 install_shim() {
   name="$1"
   target="$2"
-  for dir in /opt/homebrew/bin /usr/local/bin; do
-    if [ -d "$dir" ] && [ -w "$dir" ]; then
-      ln -sfn "$target" "$dir/$name"
-      return 0
+  oldifs="$IFS"
+  IFS=:
+  for dir in $START_PATH; do
+    IFS="$oldifs"
+    if [ -z "$dir" ]; then
+      dir="."
     fi
-    if [ -d "$dir" ] && command -v sudo >/dev/null 2>&1; then
-      sudo ln -sfn "$target" "$dir/$name"
-      return 0
+    if [ -d "$dir" ] && place_shim "$dir/$name" "$target"; then
+      hash -r
+      resolved="$(command -v "$name" || true)"
+      if [ -n "$resolved" ] && python_can_import_deps "$name"; then
+        return 0
+      fi
     fi
+    IFS=:
   done
-  mkdir -p "$HOME/.local/bin"
-  ln -sfn "$target" "$HOME/.local/bin/$name"
+  IFS="$oldifs"
+  echo "Unable to put $name on PATH for the prepared interpreter." >&2
+  return 1
 }
 
 BASE_PY="$(pick_python)" || {
@@ -138,6 +169,11 @@ if [ "$PY" != "$BASE_PY" ]; then
 fi
 
 PREPARED_PY="$(absolute_python "$PY")"
+
+# Judge python/python3 against the PATH agents inherit, not this script's PATH.
+PATH="$START_PATH"
+export PATH
+hash -r
 
 # Documented commands use `python`. Provide it when missing.
 if ! command -v python >/dev/null 2>&1; then
