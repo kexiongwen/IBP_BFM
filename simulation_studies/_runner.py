@@ -15,9 +15,11 @@ RESULTS = Path(__file__).resolve().parent / "results"
 PAPER = dict(n_iter=20_000, burn_in=10_000, thin=10)
 SMOKE = dict(n_iter=60, burn_in=20, thin=2)
 INITIALIZATIONS = {"ppca": "PPCA", "standard_normal": "Standard normal"}
+SCENARIOS = {1: experiment1, 2: experiment2}
+DEFAULT_MAX_FACTORS = 128
 
 
-def model_options(init_key, *, smoke=False, max_factors=128):
+def model_options(init_key, *, smoke=False, max_factors=DEFAULT_MAX_FACTORS):
     """Keep the model identical across starts, apart from the initial state."""
     options = dict(
         max_factors=max_factors, center=False, verbose=False,
@@ -34,7 +36,8 @@ def model_options(init_key, *, smoke=False, max_factors=128):
     raise ValueError(f"Unknown initialization: {init_key}")
 
 
-def _fit_one(data, seed, init_seed, options, plan, truth_norm):
+def fit_model(data, seed, init_seed, options):
+    """Use the same sampler, seed mapping and precision in both study drivers."""
     kwargs = {} if init_seed is None else {"init_seed": init_seed}
     with jax.enable_x64(False):
         model = GibbsNSFA(**options, seed=seed, **kwargs).fit(data)
@@ -47,7 +50,13 @@ def _fit_one(data, seed, init_seed, options, plan, truth_norm):
         or sigma2.dtype != np.float32
     ):
         raise RuntimeError("Unexpected IBP draw shape or precision")
+    return model
 
+
+def _fit_one(data, seed, init_seed, options, plan, truth_norm):
+    model = fit_model(data, seed, init_seed, options)
+    G, sigma2 = model.G_samples_, model.sigma2_samples_
+    draws = len(G)
     metrics = ESS.summarize_replication(G, sigma2, plan)
     for key in PARTITIONS:
         if metrics[key + "_count"]["valid"] == 0:
@@ -105,36 +114,17 @@ def _print_summary(summary):
         print(f"{key}: {summary[key + '_mean']:.{digits}f} ({summary[key + '_sd']:.{digits}f})")
 
 
-@jax.default_matmul_precision("highest")
-def run(scenario, init_key, results_dir=None, *, max_reps=None, smoke=False,
-        max_factors=128, allow_cpu=False):
-    """Run or resume a prefix of the 50 paired replications for one combination."""
-    if scenario not in (1, 2):
-        raise ValueError("scenario must be 1 or 2")
-    options = model_options(init_key, smoke=smoke, max_factors=max_factors)
+def study_config(scenario, init_key, options, *, smoke):
+    """Device-independent metadata shared with the paired Dis* runs."""
+    experiment = SCENARIOS[scenario]
     seeds = experiment1.load_seeds()
     init_seeds = (experiment1.load_init_seeds(data_seeds=seeds)
                   if init_key == "standard_normal" else None)
-    limit = max_reps if max_reps is not None else (1 if smoke else len(seeds))
-    if not 1 <= limit <= len(seeds):
-        raise ValueError(f"--max-reps must be in [1, {len(seeds)}]")
-    # Respect JAX's selected device even when the first visible GPU differs.
-    device = jax.numpy.asarray(0).device
-    if not (smoke or allow_cpu or device.platform == "gpu"):
-        raise RuntimeError("Expected a GPU. Use --smoke for a short test or --allow-cpu for CPU runs.")
-    t4 = device.platform == "gpu" and "T4" in device.device_kind.split()
-    label = f"experiment{scenario}_{init_key}_ibp"
-    root = RESULTS / "smoke" if smoke else (RESULTS if t4 else RESULTS / "non_t4")
-    directory = Path(results_dir) if results_dir else root / label
-    experiment = experiment1 if scenario == 1 else experiment2
     config = dict(
         scenario=scenario, n=experiment.N, p=experiment.P,
         init_key=init_key, init_method=init_key, init_title=INITIALIZATIONS[init_key],
         sampler_key="ibp", sampler_title="IBP", smoke=smoke,
         hyperparameters=dict(options, dtype="float32"),
-        device=dict(platform=device.platform, device_kind=device.device_kind,
-                    matmul_precision=jax.config.jax_default_matmul_precision,
-                    jax_version=jax.__version__, numpy_version=np.__version__),
         data_seeds=seeds, timing="pure_sampling_sec",
     )
     if scenario == 2:
@@ -143,9 +133,41 @@ def run(scenario, init_key, results_dir=None, *, max_reps=None, smoke=False,
         config["ppca_q_rule"] = "min(50, r - 1)"
     else:
         config.update(init_seed_source="init_seed.txt", init_seeds=init_seeds)
+    return config
+
+
+def device_info():
+    # Respect JAX's selected device even when the first visible GPU differs.
+    device = jax.numpy.asarray(0).device
+    return dict(platform=device.platform, device_kind=device.device_kind,
+                matmul_precision=jax.config.jax_default_matmul_precision,
+                jax_version=jax.__version__, numpy_version=np.__version__)
+
+
+@jax.default_matmul_precision("highest")
+def run(scenario, init_key, results_dir=None, *, max_reps=None, smoke=False,
+        max_factors=DEFAULT_MAX_FACTORS, allow_cpu=False):
+    """Run or resume a prefix of the 50 paired replications for one combination."""
+    if scenario not in (1, 2):
+        raise ValueError("scenario must be 1 or 2")
+    options = model_options(init_key, smoke=smoke, max_factors=max_factors)
+    config = study_config(scenario, init_key, options, smoke=smoke)
+    seeds, init_seeds = config["data_seeds"], config.get("init_seeds")
+    limit = max_reps if max_reps is not None else (1 if smoke else len(seeds))
+    if not 1 <= limit <= len(seeds):
+        raise ValueError(f"--max-reps must be in [1, {len(seeds)}]")
+    device = device_info()
+    config["device"] = device
+    if not (smoke or allow_cpu or device["platform"] == "gpu"):
+        raise RuntimeError("Expected a GPU. Use --smoke for a short test or --allow-cpu for CPU runs.")
+    t4 = device["platform"] == "gpu" and "T4" in device["device_kind"].split()
+    label = f"experiment{scenario}_{init_key}_ibp"
+    root = RESULTS / "smoke" if smoke else (RESULTS if t4 else RESULTS / "non_t4")
+    directory = Path(results_dir) if results_dir else root / label
+    experiment = SCENARIOS[scenario]
 
     completed = load_replications(directory, config)
-    print(f"{label} | {device.device_kind} | smoke={smoke} | "
+    print(f"{label} | {device['device_kind']} | smoke={smoke} | "
           f"{len(completed)} cached | target={limit} | {directory}", flush=True)
     if len(completed) < limit:
         build = experiment1.build_scenario1_truth if scenario == 1 else experiment2.build_scenario2_truth
@@ -184,7 +206,7 @@ def main(scenario, init_key, argv=None):
     parser.add_argument("--smoke", action="store_true", help="60 sweeps, 1 dataset by default")
     parser.add_argument("--max-reps", type=int, default=os.getenv("SRSR_MAX_REPS") or None,
                         help="run the first N datasets, including cached ones")
-    parser.add_argument("--max-factors", type=int, default=128, help="padded storage capacity")
+    parser.add_argument("--max-factors", type=int, default=DEFAULT_MAX_FACTORS, help="padded storage capacity")
     parser.add_argument("--results-dir", type=Path, default=os.getenv("SRSR_RESULTS_DIR") or None,
                         help="exact output directory for this combination")
     parser.add_argument("--allow-cpu", action="store_true", default=os.getenv("SRSR_ALLOW_CPU") == "1",

@@ -53,6 +53,46 @@ and `SRSR_ALLOW_CPU=1` also work. Command-line paths and replication
 limits take precedence. Leave `SRSR_RESULTS_DIR` unset when running all
 four commands with their default directories.
 
+## Paired initialization discrepancy (Dis*)
+
+[run_dis_star.py](run_dis_star.py) refits both starts on each dataset using
+the same settings and seeds as the four benchmarks. Each fit averages
+`G @ G.T + diag(sigma2)` over retained draws in float64. For each pair,
+Dis* is the Frobenius distance between these two estimates divided by the
+Frobenius norm of the true covariance. The original scalar recovery errors
+alone cannot determine this distance.
+
+```bash
+python simulation_studies/run_dis_star.py --check-only
+python simulation_studies/run_dis_star.py --smoke
+python simulation_studies/run_dis_star.py --scenario 1 --max-reps 1
+python simulation_studies/run_dis_star.py
+```
+
+The last command runs or resumes both scenarios on GPU, with 50 pairs
+per scenario. Use `--scenario 1` or `--scenario 2` to select one. A prefix
+limit includes already completed pairs. The short CPU-compatible
+`--smoke` check uses one pair per scenario with the existing 60-sweep
+schedule and a separate `smoke/` subdirectory.
+
+By default, the script looks for both original benchmark directories
+under `results/` (or `results/smoke/` for a short check). If neither is
+present for a scenario, it computes Dis* and both recovery errors from
+scratch. If either is present, it checks both histories before fitting.
+Use `--history-dir PATH` to require matching checkpoints under a specific
+directory or `--no-history` to skip the comparison. If historical files
+appear after starting a run without them, resume with `--no-history`.
+`--check-only` validates inputs and existing progress without fitting or writing.
+
+Results go to `dis_star_results/experiment{1,2}_ibp/`. Use `--output-dir`
+to change the root. Keep one writer per scenario. The script saves the
+PPCA covariance until it commits the pair to `checkpoint.json`. Rerun
+with the same settings to resume. After all pairs, `summary.json` reports
+`dis_star_mean`, sample `dis_star_sd` and the number of historical RE
+checks. Review `re_mismatches` before combining the results with the
+original table. Differences above `1e-10 + 1e-8 * historical_RE` are
+flagged. With no history, mismatch statistics are `null`.
+
 ## Design and pairing
 
 Both scenarios use 100 observations and five true factors.
