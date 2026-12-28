@@ -53,24 +53,35 @@ def fit_model(data, seed, init_seed, options):
     return model
 
 
-def _fit_one(data, seed, init_seed, options, plan, truth_norm):
-    model = fit_model(data, seed, init_seed, options)
+def covariance_plan(truth, options):
+    """Prepare the truth partitions once for all chains with this draw schedule."""
+    draws = (options["n_iter"] - options["burn_in"]) // options["thin"]
+    return ESS.prepare_covariance(truth, draws)
+
+
+def covariance_metrics(model, plan, *, include_error=True):
+    """Use the same ESS partitions and pure scan timing in both study drivers."""
     G, sigma2 = model.G_samples_, model.sigma2_samples_
-    draws = len(G)
-    metrics = ESS.summarize_replication(G, sigma2, plan)
+    metrics = ESS.summarize_replication(G, sigma2, plan, include_error=include_error)
     for key in PARTITIONS:
         if metrics[key + "_count"]["valid"] == 0:
             # A whole group can stay exactly zero under a point-mass prior.
             metrics[key] = dict.fromkeys(ESS.ESS_SUMMARY_KEYS)
+    metrics.update(sampling_sec=model.timings_["pure_sampling_sec"],
+                   n_draws=len(G), dtype=str(G.dtype))
+    return metrics
+
+
+def _fit_one(data, seed, init_seed, options, plan, truth_norm):
+    model = fit_model(data, seed, init_seed, options)
+    metrics = covariance_metrics(model, plan)
     timing = model.timings_
     k, alpha = model.K_samples_, model.alpha_samples_
     metrics.update(
         relative_covariance_error=float(metrics.pop("frobenius") / truth_norm),
-        sampling_sec=timing["pure_sampling_sec"],
         compile_sec=timing["compilation_sec"],
         initialization_sec=timing["initialization_sec"],
         runtime_sec=timing["sampling_sec"],
-        n_draws=draws, dtype=str(G.dtype),
         K_init=model.raw_output_["K_init"], K_min=int(k.min()), K_max=int(k.max()),
         K_mean=float(k.mean()), alpha_min=float(alpha.min()), alpha_max=float(alpha.max()),
         alpha_mean=float(alpha.mean(dtype=np.float64)),
@@ -105,7 +116,7 @@ def average_metrics(records):
     return summary
 
 
-def _print_summary(summary):
+def print_summary(summary):
     for group in PARTITIONS:
         fields = summary[group + "_mean"]
         values = " ".join(f"{k}={v:.1f}" if v is not None else f"{k}=NA" for k, v in fields.items())
@@ -173,8 +184,7 @@ def run(scenario, init_key, results_dir=None, *, max_reps=None, smoke=False,
         build = experiment1.build_scenario1_truth if scenario == 1 else experiment2.build_scenario2_truth
         B, omega, truth = build()
         truth_norm = np.linalg.norm(truth, ord="fro")
-        draws = (options["n_iter"] - options["burn_in"]) // options["thin"]
-        plan = ESS.prepare_covariance(truth, draws)
+        plan = covariance_plan(truth, options)
         for i in range(len(completed), limit):
             seed = seeds[i]
             init_seed = None if init_seeds is None else init_seeds[i]
@@ -197,7 +207,7 @@ def run(scenario, init_key, results_dir=None, *, max_reps=None, smoke=False,
     payload = dict(config, n_replications=len(completed), summary=summary,
                    paper_run_complete=not smoke and t4 and len(completed) == len(seeds))
     write_json(directory / "summary.json", payload)
-    _print_summary(summary)
+    print_summary(summary)
     return payload
 
 

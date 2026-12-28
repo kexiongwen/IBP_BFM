@@ -85,13 +85,26 @@ appear after starting a run without them, resume with `--no-history`.
 `--check-only` validates inputs and existing progress without fitting or writing.
 
 Results go to `dis_star_results/experiment{1,2}_ibp/`. Use `--output-dir`
-to change the root. Keep one writer per scenario. The script saves the
-PPCA covariance until it commits the pair to `checkpoint.json`. Rerun
-with the same settings to resume. After all pairs, `summary.json` reports
-`dis_star_mean`, sample `dis_star_sd` and the number of historical RE
-checks. Review `re_mismatches` before combining the results with the
-original table. Differences above `1e-10 + 1e-8 * historical_RE` are
-flagged. With no history, mismatch statistics are `null`.
+to change the root. Each fit supplies its own covariance ESS, recovery
+error (RE) and pure sampling time, even when no history is available.
+
+- `checkpoint.json` saves each completed pair with its seeds and `dis_star`.
+  The `ppca` and `standard_normal` records each include `ess_nonzero`,
+  `ess_zero`, their valid and undefined counts, `relative_covariance_error`,
+  and `sampling_sec`. Timing includes burn-in and excludes ESS computation.
+- After all pairs, `summary.json` reports `dis_star_mean`, sample `dis_star_sd`
+  and historical RE checks. The `ppca` and `standard_normal` sections use
+  the same aggregation as the individual benchmarks, including
+  `ess_nonzero_mean`, `ess_zero_mean`, RE and sampling time means and
+  sample SDs. See [Reading the summary](#reading-the-summary) below.
+- `ppca_pending.npz` holds the PPCA covariance and diagnostics until the
+  pair is saved. Rerun with the same settings to resume. Keep one writer
+  per scenario. Earlier paired checkpoints lack ESS and timing. Use a
+  fresh `--output-dir` to rerun those pairs.
+
+Review `re_mismatches` before combining the results with the original table.
+Differences above `1e-10 + 1e-8 * historical_RE` are flagged. With no
+history, mismatch statistics are `null`.
 
 ## Design and pairing
 
@@ -114,7 +127,7 @@ factor has a Gamma(1, 1) loading precision prior. The IBP concentration
 starts at 1 and is sampled with a Gamma(1, 1) prior. Gamma parameters are
 shape and rate. Sampling uses float32 and `highest` matmul precision.
 
-## Outputs and resume
+## Individual benchmark outputs and resume
 
 Each combination has its own directory, for example
 `simulation_studies/results/experiment1_ppca_ibp/`. Short runs go under

@@ -5,7 +5,8 @@
     python simulation_studies/run_dis_star.py --scenario 1 --max-reps 1
     python simulation_studies/run_dis_star.py
 
-Each pair refits PPCA and standard normal starts on the same dataset. Existing
+Each pair refits PPCA and standard normal starts on the same dataset and records
+covariance ESS, recovery error and pure sampling time for each chain. Existing
 benchmark checkpoints are read-only references for checking recovery errors.
 Run only one writer per scenario and reuse the output directory to resume.
 """
@@ -36,7 +37,7 @@ if not globals().get("__package__"):
 
 import NSFA_JAX
 from simulation_studies import _runner
-from simulation_studies._checkpoints import load_replications, write_json
+from simulation_studies._checkpoints import load_replications, validate_metrics, write_json
 
 HISTORY_DIR = SIM_DIR / "results"
 OUTPUT_DIR = SIM_DIR / "dis_star_results"
@@ -97,12 +98,13 @@ def _study(scenario, history, *, smoke, max_factors):
             reference[start], devices[start] = _history(folder, configs[start], total)
 
     # Scenario 2 imports the seed loaders and dataset generator from experiment1.
-    sources = [SIM_DIR / name for name in ("experiment1.py", "_runner.py", "run_dis_star.py")]
+    sources = [SIM_DIR / name for name in ("experiment1.py", "_runner.py", "ESS.py",
+                                            "_checkpoints.py", "run_dis_star.py")]
     if scenario == 2:
         sources.append(SIM_DIR / "experiment2.py")
     sources.extend(sorted(package.glob("*.py")))
     return dict(
-        version=1, scenario=scenario, sampler_key="ibp", smoke=smoke,
+        version=2, scenario=scenario, sampler_key="ibp", smoke=smoke, timing=design["timing"],
         n=design["n"], p=design["p"], truth_seed=design.get("truth_seed"),
         models=models, seeds=seeds[:total], init_seeds=init_seeds[:total],
         ppca_q_rule=configs["ppca"]["ppca_q_rule"], dtype="float32",
@@ -111,15 +113,31 @@ def _study(scenario, history, *, smoke, max_factors):
     )
 
 
-def _fit(config, i, start, data):
-    """Return only the float64 mean of G_s G_s^T + diag(sigma2_s) before the next fit."""
+@dataclass
+class _Fit:
+    sigma: np.ndarray
+    metrics: dict
+
+
+def _validate_metrics(metrics, config, start):
+    options = dict(config["models"][start], dtype=config["dtype"])
+    validate_metrics(metrics, dict(p=config["p"], hyperparameters=options))
+
+
+def _fit(config, i, start, data, plan, truth, norm):
+    """Keep only the float64 covariance mean and chain summaries between fits."""
     init_seed = config["init_seeds"][i] if start == "standard_normal" else None
     model = _runner.fit_model(data, config["seeds"][i], init_seed, config["models"][start])
     sigma = model.Sigma_mean_
     if (sigma.dtype != np.float64 or sigma.shape != (config["p"], config["p"])
             or not np.isfinite(sigma).all()):
         raise ValueError(f"Invalid covariance for replication {i}, {start}")
-    return sigma
+    # Use the same covariance mean for Dis* and RE, and the retained draws for ESS.
+    metrics = _runner.covariance_metrics(model, plan, include_error=False)
+    refs = config["historical_re"].get(start)
+    metrics.update(_compare_re(sigma, truth, norm, refs[i] if refs is not None else None))
+    _validate_metrics(metrics, config, start)
+    return _Fit(sigma, metrics)
 
 
 def _distance(left, right, truth_norm):
@@ -140,7 +158,7 @@ class _Job:
     limit: int
     pairs: list[dict] = field(default_factory=list)
     environment: dict | None = None
-    pending: tuple[np.ndarray, np.ndarray] | None = None
+    pending: tuple[_Fit, np.ndarray] | None = None
 
     @property
     def needs_fit(self):
@@ -154,22 +172,26 @@ class _Job:
         values = [pair["dis_star"] for pair in self.pairs]
         checks = [pair[start] for pair in self.pairs for start in STARTS
                   if pair[start]["matches"] is not None]
+        summaries = {start: _runner.average_metrics([pair[start] for pair in self.pairs])
+                     for start in STARTS}
         return dict(scenario=self.config["scenario"], sampler_key="ibp", smoke=self.config["smoke"],
                     n_replications=len(values), dis_star_mean=float(np.mean(values)),
                     dis_star_sd=float(np.std(values, ddof=1)) if len(values) > 1 else None,
                     re_checks=len(checks),
                     re_mismatches=sum(not c["matches"] for c in checks) if checks else None,
-                    max_abs_re_diff=max((c["abs_diff"] for c in checks), default=None))
+                    max_abs_re_diff=max((c["abs_diff"] for c in checks), default=None),
+                    **summaries)
 
     def save(self):
         payload = dict(config=self.config, environment=self.environment, replications=self.pairs)
         write_json(self.folder / "checkpoint.json", dict(payload, checksum=_digest(payload)))
 
 
-def _save_pending(path, job, index, data_hash, sigma):
-    meta = dict(run_id=job.run_id, rep_index=index, data_hash=data_hash, sigma_hash=_array_hash(sigma))
+def _save_pending(path, job, index, data_hash, ppca):
+    meta = dict(run_id=job.run_id, rep_index=index, data_hash=data_hash,
+                sigma_hash=_array_hash(ppca.sigma), metrics=ppca.metrics)
     with NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete_on_close=False) as f:
-        np.savez(f, metadata=json.dumps(meta), checksum=_digest(meta), sigma=sigma)
+        np.savez(f, metadata=json.dumps(meta), checksum=_digest(meta), sigma=ppca.sigma)
         f.close()
         Path(f.name).replace(path)
 
@@ -193,6 +215,7 @@ def _load_pending(path, job):
                     or meta["sigma_hash"] != _array_hash(sigma)):
                 raise ValueError("Wrong configuration, index or covariance")
             data_hash = meta["data_hash"]
+            _validate_metrics(meta["metrics"], config, "ppca")
     except (BadZipFile, EOFError, KeyError, ValueError, TypeError) as exc:
         raise ValueError(f"Invalid PPCA checkpoint {path}: {exc}") from exc
     if index < count:  # Pair was committed just before the old file could be removed.
@@ -202,7 +225,7 @@ def _load_pending(path, job):
     data = _runner.SCENARIOS[scenario].generate_dataset(config["seeds"][index], b, omega)
     if _array_hash(data) != data_hash:
         raise ValueError(f"Regenerated dataset differs from {path}")
-    return sigma, data
+    return _Fit(sigma, meta["metrics"]), data
 
 
 def _read_progress(job):
@@ -222,6 +245,12 @@ def _read_progress(job):
                                      or r["init_seed"] != job.config["init_seeds"][i]
                                      for i, r in enumerate(job.pairs)):
         raise ValueError(f"Incorrect replication order in {checkpoint}")
+    for pair in job.pairs:
+        for start in STARTS:
+            try:
+                _validate_metrics(pair[start], job.config, start)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid {start} metrics in {checkpoint}") from exc
     pending = job.folder / "ppca_pending.npz"
     if pending.exists():
         job.pending = _load_pending(pending, job)
@@ -244,6 +273,7 @@ def _run_group(job):
         norm = float(np.linalg.norm(truth, ord="fro"))
         if not math.isfinite(norm) or norm <= 0:
             raise ValueError("Expected a finite nonzero population covariance")
+        plan = _runner.covariance_plan(truth, config["models"]["ppca"])
     for i in range(len(job.pairs), job.limit):
         seed = config["seeds"][i]
         label = f"[{job.folder.name}] {i + 1}/{len(config['seeds'])}"
@@ -251,33 +281,39 @@ def _run_group(job):
             data = _runner.SCENARIOS[scenario].generate_dataset(seed, b, omega)
             data_hash = _array_hash(data)
             print(f"{label} seed={seed} ppca", flush=True)
-            ppca = _fit(config, i, "ppca", data)
+            ppca = _fit(config, i, "ppca", data, plan, truth, norm)
             _save_pending(pending, job, i, data_hash, ppca)
         else:
             ppca, data = job.pending
             job.pending = None
             print(f"{label} resuming after PPCA", flush=True)
         print(f"{label} standard_normal init_seed={config['init_seeds'][i]}", flush=True)
-        normal = _fit(config, i, "standard_normal", data)
+        normal = _fit(config, i, "standard_normal", data, plan, truth, norm)
         pair = dict(rep_index=i, seed=seed, init_seed=config["init_seeds"][i],
-                    dis_star=_distance(ppca, normal, norm))
-        for start, sigma in zip(STARTS, (ppca, normal), strict=True):
-            refs = config["historical_re"].get(start)
-            check = _compare_re(sigma, truth, norm, refs[i] if refs is not None else None)
-            pair[start] = check
-            if check["matches"] is False:
-                print(f"{label} WARNING {start} RE differs from history: {check}", flush=True)
+                    dis_star=_distance(ppca.sigma, normal.sigma, norm),
+                    ppca=ppca.metrics, standard_normal=normal.metrics)
+        for start in STARTS:
+            metrics = pair[start]
+            if metrics["matches"] is False:
+                print(f"{label} WARNING {start} RE differs from history by {metrics['abs_diff']}",
+                      flush=True)
         job.pairs.append(pair)
         job.save()
         pending.unlink()
-        print(f"{label} Dis*={pair['dis_star']:.8f}", flush=True)
+        print(f"{label} Dis*={pair['dis_star']:.8f} | sampling_sec "
+              f"ppca={ppca.metrics['sampling_sec']:.2f} "
+              f"standard_normal={normal.metrics['sampling_sec']:.2f}", flush=True)
 
     if len(job.pairs) < len(config["seeds"]):
         return dict(n_completed=len(job.pairs))
     result = job.summary()
     if not (job.folder / "summary.json").exists():
         write_json(job.folder / "summary.json", result)
-    print(f"[{job.folder.name}] {result}", flush=True)
+    paired = {key: value for key, value in result.items() if key not in STARTS}
+    print(f"[{job.folder.name}] {paired}", flush=True)
+    for start in STARTS:
+        print(f"[{job.folder.name}] {start}", flush=True)
+        _runner.print_summary(result[start])
     return result
 
 
