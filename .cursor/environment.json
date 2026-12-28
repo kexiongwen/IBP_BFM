@@ -1,0 +1,6 @@
+{
+  "platform": "macos",
+  "macos": {
+    "xcode": "27"
+  }
+}
