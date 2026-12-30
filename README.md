@@ -237,6 +237,21 @@ and covariance ESS, recovery error and runtime summaries.
 python simulation_studies/run_experiment1_ppca_ibp.py --smoke
 ```
 
+## Section 6.2 SHIP-TREND study
+
+The [study guide](data/README.md) explains how to reproduce the IBP
+results for Tables 5 and 6 using 1,162 whole-blood expression probes from
+GSE36382. Each of 50 repetitions draws 120 participants without replacement
+from a pool of 400. Both PPCA and standard normal starts use the same subset.
+All repetitions share a fixed test set of 591 participants. The analysis
+centres each probe without rescaling it.
+
+Run the Section 6.2 tests on synthetic data without downloading the cohort.
+
+```bash
+python -m pytest -q data/test_ship.py
+```
+
 ## Demos
 
 Two synthetic scenarios reproduce the data generators used by the CSP_BFM notebooks:
@@ -285,6 +300,7 @@ NSFA_JAX/
 ├── _factor_scores.py   # On-demand posterior factor scores
 ├── _posterior.py       # Label-invariant covariance summaries
 └── _diagnostics.py     # Single-chain precision diagnostics
+data/                   # Section 6.2 SHIP-TREND experiment and synthetic tests
 demos/
 ├── data.py             # Synthetic data generators
 ├── evaluate.py         # Shared evaluation and metrics
