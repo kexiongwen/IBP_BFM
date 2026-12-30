@@ -2,5 +2,6 @@
   "platform": "macos",
   "macos": {
     "xcode": "27"
-  }
+  },
+  "install": "bash .cursor/install-simulation-deps.sh"
 }
